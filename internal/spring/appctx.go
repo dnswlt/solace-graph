@@ -51,46 +51,57 @@ type StreamBinding struct {
 // to the file path holding it. It returns ok=false if the location cannot be resolved.
 type ImportResolver func(location string) (path string, ok bool)
 
-// ReadApplicationProperties reads a directory or file as Spring application properties YAML.
-// For directories, all application[-*].yml files are read; profile-specific files whose
-// suffix matches any of the excludeProfiles regexes are skipped.
+// ReadApplicationProperties reads one application context from the given directories
+// or files of Spring application properties YAML. For directories, all
+// application[-*].yml files are read; profile-specific files whose suffix matches any of
+// the excludeProfiles regexes are skipped. Earlier paths take precedence: pass the
+// application's own resources first, then those of libraries whose configuration is
+// loaded into the same context.
 //
 // spring.config.import locations are resolved via resolve (which may be nil to skip
-// imports entirely).
+// imports entirely). Each file is read at most once, whether listed directly or imported
+// (possibly several times), so that its list items are not appended twice.
 //
 // It returns a mapping from flattened keys ("my.funny.property") to their values.
-func ReadApplicationProperties(path string, resolve ImportResolver, excludeProfiles []*regexp.Regexp) (map[string]string, error) {
-	result := make(map[string]string)
-	info, err := os.Stat(path)
-	if err != nil {
-		return nil, fmt.Errorf("spring properties: cannot stat %s: %w", path, err)
-	}
-	if info.IsDir() {
+func ReadApplicationProperties(paths []string, resolve ImportResolver, excludeProfiles []*regexp.Regexp) (map[string]string, error) {
+	r := &propsReader{result: make(map[string]string), read: make(map[string]bool)}
+	for _, path := range paths {
+		info, err := os.Stat(path)
+		if err != nil {
+			return nil, fmt.Errorf("spring properties: cannot stat %s: %w", path, err)
+		}
+		if !info.IsDir() {
+			if err := r.readAndMerge(path); err != nil {
+				return nil, err
+			}
+			continue
+		}
 		entries, err := os.ReadDir(path)
 		if err != nil {
 			return nil, fmt.Errorf("spring properties: cannot read directory %s: %w", path, err)
 		}
 		for _, entry := range entries {
 			if !entry.IsDir() && applicationYMLPattern.MatchString(entry.Name()) && !excludedProfile(entry.Name(), excludeProfiles) {
-				err := readAndMerge(filepath.Join(path, entry.Name()), result)
-				if err != nil {
+				if err := r.readAndMerge(filepath.Join(path, entry.Name())); err != nil {
 					slog.Warn("spring: skipping file", "file", entry.Name(), "err", err)
 				}
 			}
 		}
-	} else {
-		if err := readAndMerge(path, result); err != nil {
-			return nil, err
-		}
 	}
 
-	if err := processImports(result, resolve); err != nil {
+	if err := r.processImports(resolve); err != nil {
 		return nil, err
 	}
 
-	resolvePlaceholders(result)
+	resolvePlaceholders(r.result)
 
-	return result, nil
+	return r.result, nil
+}
+
+// propsReader accumulates the flattened properties of one application context.
+type propsReader struct {
+	result map[string]string
+	read   map[string]bool // cleaned paths of files already merged into result
 }
 
 // excludedProfile reports whether the profile suffix of the given application YAML filename
@@ -114,7 +125,16 @@ func excludedProfile(filename string, excludeProfiles []*regexp.Regexp) bool {
 
 var mavenPlaceholderRe = regexp.MustCompile(`@([^@\s]+)@`)
 
-func readAndMerge(path string, result map[string]string) error {
+// readAndMerge merges the YAML file at path into r.result (first value wins), unless
+// it was merged before.
+func (r *propsReader) readAndMerge(path string) error {
+	if abs, err := filepath.Abs(path); err == nil {
+		path = abs
+	}
+	if r.read[path] {
+		return nil
+	}
+	r.read[path] = true
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return fmt.Errorf("spring properties: cannot read %s: %w", path, err)
@@ -134,7 +154,7 @@ func readAndMerge(path string, result map[string]string) error {
 		} else if err != nil {
 			return fmt.Errorf("spring properties: cannot parse %s: %w", path, err)
 		}
-		flattenValue(root, "", result)
+		flattenValue(root, "", r.result)
 	}
 	return nil
 }
@@ -192,7 +212,7 @@ type anImport struct {
 	optional bool   // true if declared with the "optional:" prefix
 }
 
-func processImports(result map[string]string, resolve ImportResolver) error {
+func (r *propsReader) processImports(resolve ImportResolver) error {
 	if resolve == nil {
 		return nil
 	}
@@ -200,7 +220,7 @@ func processImports(result map[string]string, resolve ImportResolver) error {
 
 	for {
 		var toImport []anImport
-		for k, v := range result {
+		for k, v := range r.result {
 			if !importKeyPattern.MatchString(k) {
 				continue
 			}
@@ -225,7 +245,7 @@ func processImports(result map[string]string, resolve ImportResolver) error {
 				}
 				continue
 			}
-			if err := readAndMerge(path, result); err != nil {
+			if err := r.readAndMerge(path); err != nil {
 				slog.Warn("spring: skipping import", "import", imp.location, "err", err)
 			}
 		}

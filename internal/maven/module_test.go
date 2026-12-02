@@ -3,6 +3,7 @@ package maven
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 )
 
@@ -101,5 +102,42 @@ func TestScanAndResolve(t *testing.T) {
 	otherShared := other.ResourceFiles["shared.yml"]
 	if got, _ := mods.ResolveResource(app, "shared.yml"); got == otherShared {
 		t.Errorf("app resolved shared.yml to other's copy %q; classpath leaked", otherShared)
+	}
+}
+
+// TestClasspathSkipsTestScope checks that test-scoped dependencies stay off the runtime
+// classpath, both direct ones and those declared by a dependency.
+func TestClasspathSkipsTestScope(t *testing.T) {
+	root := t.TempDir()
+	testDep := func(artifactId string) string {
+		return `<dependency><groupId>com.example</groupId><artifactId>` + artifactId +
+			`</artifactId><scope>test</scope></dependency>`
+	}
+	pom := func(artifactId string, deps ...string) string {
+		s := `<project><groupId>com.example</groupId><artifactId>` + artifactId + `</artifactId><dependencies>`
+		for _, d := range deps {
+			s += d
+		}
+		return s + `</dependencies></project>`
+	}
+	dep := func(artifactId string) string {
+		return `<dependency><groupId>com.example</groupId><artifactId>` + artifactId + `</artifactId></dependency>`
+	}
+
+	writeFile(t, filepath.Join(root, "app", "pom.xml"), pom("app", dep("lib"), testDep("app-testkit")))
+	writeFile(t, filepath.Join(root, "lib", "pom.xml"), pom("lib", testDep("lib-testkit")))
+	writeFile(t, filepath.Join(root, "app-testkit", "pom.xml"), pom("app-testkit"))
+	writeFile(t, filepath.Join(root, "lib-testkit", "pom.xml"), pom("lib-testkit"))
+
+	mods, err := Scan([]string{root})
+	if err != nil {
+		t.Fatalf("Scan: %v", err)
+	}
+	var got []string
+	for _, m := range mods.Classpath(mods.byKey["com.example:app"]) {
+		got = append(got, m.ArtifactId)
+	}
+	if want := []string{"app", "lib"}; !slices.Equal(got, want) {
+		t.Errorf("classpath = %v, want %v", got, want)
 	}
 }

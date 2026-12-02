@@ -159,9 +159,11 @@ func collectResourceFiles(resDir string) (map[string]string, error) {
 	return files, nil
 }
 
-// Classpath returns m followed by the transitive closure of its dependency modules
-// that are present in the scanned set, in breadth-first order. Self always comes
-// first so that a module's own resources take precedence over its dependencies'.
+// Classpath returns m followed by the transitive closure of its runtime dependency
+// modules that are present in the scanned set, in breadth-first order. Self always
+// comes first so that a module's own resources take precedence over its dependencies'.
+// Test-scoped dependencies are skipped at every level: Maven never puts them on the
+// runtime classpath, directly or transitively.
 func (ms *Modules) Classpath(m *Module) []*Module {
 	var order []*Module
 	seen := map[string]bool{m.Key(): true}
@@ -169,6 +171,9 @@ func (ms *Modules) Classpath(m *Module) []*Module {
 
 	for i := 0; i < len(order); i++ {
 		for _, dep := range order[i].Dependencies {
+			if dep.Scope == "test" {
+				continue
+			}
 			key := dep.GroupId + ":" + dep.ArtifactId
 			if seen[key] {
 				continue

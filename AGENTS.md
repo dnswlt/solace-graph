@@ -9,16 +9,27 @@ design and the code layout. Read both before changing behavior.
 Deliberate, non-obvious intent — easy to get wrong without context. Each notes where it
 lives in the code.
 
-- **Maven modules are the unit of collection.** `collect` scans the roots for `pom.xml`
-  (`maven.Scan`), *not* for `application*.yml`. Each module maps to at most one
-  application, keyed by its full **GAV**. Aggregator/library modules (no
-  `src/main/resources`) contribute nothing.
+- **Spring Boot applications are the unit of collection.** `collect` scans for `pom.xml`
+  (`maven.Scan`), *not* `application*.yml`; one application per module with a Boot main
+  class, keyed by **GAV**. Libraries never become nodes. Detection
+  (`spring.HasBootMainClass`) requires a `main` method in the same file as a Boot marker:
+  libraries ship startup helpers that call `SpringApplication.run` without one. The POM
+  is no alternative: the Boot plugin is inherited everywhere and disabled per module via
+  repo-specific properties.
+
+- **Library config is loaded into each application that depends on it** (`contextDirs`):
+  the resources of the non-application modules on its runtime classpath join its context,
+  after its own. Merge properties, not bindings: library configs use the app's
+  placeholders, binders and request/reply mappings. Library bindings no app depends on are
+  dropped with a warning. Files are read once per context (`propsReader.read`), or list
+  items would be appended twice.
 
 - **The classpath is simulated from declared Maven dependencies.** A `classpath:`
   `spring.config.import` is resolved only against the importing module's own resources plus
   its (transitive) dependency modules' resources (`Modules.Classpath` / `ResolveResource`)
   — a heuristic reconstruction: no Maven invocation, no external JARs. Modules outside the
-  scanned set are simply absent from the classpath.
+  scanned set are simply absent from the classpath, and so are `test`-scoped dependencies
+  (at every level, as in Maven).
 
 - **Context instantiation is heuristic, not a real Spring runtime**
   (`spring.ReadApplicationProperties`): flatten a module's `application*.yml`, follow
@@ -152,5 +163,6 @@ the local copy; run it only after syncing a new copy from swcat.
 - Logging via `log/slog` to stderr; JSON results to stdout. `-v` enables debug logging.
 - Run `gofmt`, `go vet`, and `go test ./...` before finishing. Tests live in `maven`
   (`Scan`/classpath), `spring` (placeholder resolution, imports, topic matching,
-  request/reply detection), `graph` (edge directions) and `swcat` (reported relations); add
-  to those when changing the heuristics.
+  request/reply detection, main-class detection), `commands` (application detection and
+  library folding in `collect`), `graph` (edge directions) and `swcat` (reported
+  relations); add to those when changing the heuristics.

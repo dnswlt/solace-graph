@@ -32,7 +32,8 @@ sgraph collect [-exclude-profile <regex>]... [-exclude-app <regex>]... <root> [<
   several define the same property the file read first (by name) wins — so without the
   exclusion, a hard-coded value in `application-local.yml` can shadow the real
   (placeholder-based) destination in, say, `application-solace.yml`.
-- `-exclude-app <regex>`: skip applications whose artifactId matches. Repeatable.
+- `-exclude-app <regex>`: skip modules whose artifactId matches: matching applications
+  are not reported, matching libraries are not loaded into applications. Repeatable.
 - `<root>`: one or more directories to scan recursively for `pom.xml` modules.
 
 ### 2. Build dependency report
@@ -90,14 +91,26 @@ Pass `-v` before the command for debug logging, e.g. `sgraph -v collect ...`.
 
 ## How it works
 
-1. **Module discovery**: `collect` walks the roots looking for `pom.xml` files. Each Maven
-   module maps to at most one application, identified by its full Maven **GAV**
-   (`groupId:artifactId:version`). Modules without a `src/main/resources` (e.g. aggregator
-   or library modules) contribute nothing.
-2. **Context reading**: for each module it flattens all `application*.yml` files (YAML
-   only; `.properties` is not supported), follows `spring.config.import` directives, and
-   resolves `${...}` placeholders with Spring's relaxed binding rules. This is a heuristic
-   reconstruction of the Spring context, not a real Spring runtime.
+1. **Application discovery**: `collect` walks the roots looking for `pom.xml` files.
+   A Maven module is an application only if its main sources (`src/main/java`,
+   `src/main/kotlin`) contain a Spring Boot main class: a file declaring a `main` method
+   that is annotated `@SpringBootApplication` or starts Spring Boot
+   (`SpringApplication.run`, `SpringApplicationBuilder`, Kotlin `runApplication`).
+   Startup helpers without a `main` method don't count, so libraries that ship them
+   stay libraries. Each application is identified by its full Maven **GAV**
+   (`groupId:artifactId:version`). All other modules are libraries: they are never
+   reported on their own.
+2. **Context reading**: for each application it flattens all `application*.yml` files
+   (YAML only; `.properties` is not supported) of the module **and of every library
+   module on its runtime classpath** (its transitive non-`test` dependencies among the
+   scanned modules), follows `spring.config.import` directives, and resolves `${...}`
+   placeholders with Spring's relaxed binding rules. This is a heuristic reconstruction
+   of the Spring context, not a real Spring runtime.
+   - Library configuration is loaded whether the application imports it or loads it by
+     other means (e.g. an `EnvironmentPostProcessor` reading `classpath*:` patterns),
+     so a library's bindings belong to each application that depends on it. The
+     application's own values win over a library's. Library bindings no scanned
+     application depends on are dropped with a warning.
    - `classpath:` imports are resolved against a **simulated classpath**: the module's own
      resources plus the resources of the modules it (transitively) depends on, per the
      `<dependencies>` in its `pom.xml`.

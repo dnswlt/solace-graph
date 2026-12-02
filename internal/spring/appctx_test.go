@@ -15,7 +15,7 @@ func TestReadApplicationProperties(t *testing.T) {
 	_, file, _, _ := runtime.Caller(0)
 	dir := filepath.Dir(file)
 
-	props, err := ReadApplicationProperties(dir, nil, nil)
+	props, err := ReadApplicationProperties([]string{dir}, nil, nil)
 	if err != nil {
 		t.Fatalf("ReadApplicationProperties: %v", err)
 	}
@@ -59,7 +59,7 @@ spring:
 	}
 	f.Close()
 
-	props, err := ReadApplicationProperties(f.Name(), nil, nil)
+	props, err := ReadApplicationProperties([]string{f.Name()}, nil, nil)
 	if err != nil {
 		t.Fatalf("ReadApplicationProperties: %v", err)
 	}
@@ -130,7 +130,7 @@ application:
 		return p, ok
 	}
 
-	props, err := ReadApplicationProperties(appYml, resolve, nil)
+	props, err := ReadApplicationProperties([]string{appYml}, resolve, nil)
 	if err != nil {
 		t.Fatalf("ReadApplicationProperties: %v", err)
 	}
@@ -510,10 +510,11 @@ app:
 	}
 	f.Close()
 
-	result := make(map[string]string)
-	if err := readAndMerge(f.Name(), result); err != nil {
+	r := &propsReader{result: make(map[string]string), read: make(map[string]bool)}
+	if err := r.readAndMerge(f.Name()); err != nil {
 		t.Fatalf("readAndMerge failed: %v", err)
 	}
+	result := r.result
 
 	tests := []struct {
 		key  string
@@ -550,7 +551,7 @@ spring.cloud.stream.requestreply.bindingMapping:
 spring.cloud.stream.requestreply.bindingMapping:
   - binding: three
 `)
-	props, err := ReadApplicationProperties(dir, nil, nil)
+	props, err := ReadApplicationProperties([]string{dir}, nil, nil)
 	if err != nil {
 		t.Fatalf("ReadApplicationProperties: %v", err)
 	}
@@ -653,5 +654,95 @@ func TestTopicLevelsNestedPlaceholders(t *testing.T) {
 		if got := TopicLevels(tt.topic, tt.syntax); !reflect.DeepEqual(got, tt.want) {
 			t.Errorf("TopicLevels(%q) = %q, want %q", tt.topic, got, tt.want)
 		}
+	}
+}
+
+func TestReadApplicationPropertiesLibraryDirs(t *testing.T) {
+	// A library's configuration loaded into an application's context (as an
+	// EnvironmentPostProcessor does) is resolved against the application's
+	// properties, and the application's own values win.
+	root := t.TempDir()
+	write := func(path, content string) {
+		path = filepath.Join(root, path)
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("app/application.yml", `
+stage-prefix: ${TOPIC_STAGE}
+shared: from-app
+spring.cloud.stream:
+  binders.sol.type: solace
+  requestreply.bindingMapping:
+    - binding: appReq
+`)
+	write("lib/application-lib-default.yml", `
+shared: from-lib
+spring.cloud.stream:
+  bindings.libOut-out-0:
+    destination: lib/${stage-prefix}/events
+    binder: sol
+  requestreply.bindingMapping:
+    - binding: libReq
+`)
+
+	props, err := ReadApplicationProperties(
+		[]string{filepath.Join(root, "app"), filepath.Join(root, "lib")}, nil, nil)
+	if err != nil {
+		t.Fatalf("ReadApplicationProperties: %v", err)
+	}
+	if got, want := props["spring.cloud.stream.bindings.libOut-out-0.destination"], "lib/${TOPIC_STAGE}/events"; got != want {
+		t.Errorf("library destination = %q, want %q", got, want)
+	}
+	if got := props["shared"]; got != "from-app" {
+		t.Errorf("shared = %q, want the application's value", got)
+	}
+	// List items from the library are appended to the application's.
+	if got := props["spring.cloud.stream.requestreply.bindingMapping[1].binding"]; got != "libReq" {
+		t.Errorf("bindingMapping[1] = %q, want libReq", got)
+	}
+	bs := StreamBindings(props)
+	if len(bs) != 1 || bs[0].BinderType != "solace" {
+		t.Errorf("bindings = %+v, want one solace binding (binder declared by the app)", bs)
+	}
+}
+
+func TestReadApplicationPropertiesReadsFilesOnce(t *testing.T) {
+	// A library file that is both in the context's directories and imported (even
+	// twice, under different locations) is merged once: its list items must not be
+	// appended a second time.
+	root := t.TempDir()
+	appDir, libDir := filepath.Join(root, "app"), filepath.Join(root, "lib")
+	for _, d := range []string{appDir, libDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	libYml := filepath.Join(libDir, "application-lib.yml")
+	if err := os.WriteFile(filepath.Join(appDir, "application.yml"), []byte(`
+spring.config.import: classpath:application-lib.yml, optional:classpath:/application-lib.yml
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(libYml, []byte(`
+spring.cloud.stream.requestreply.bindingMapping:
+  - binding: one
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	resolve := func(string) (string, bool) { return libYml, true }
+
+	props, err := ReadApplicationProperties([]string{appDir, libDir}, resolve, nil)
+	if err != nil {
+		t.Fatalf("ReadApplicationProperties: %v", err)
+	}
+	if got := props["spring.cloud.stream.requestreply.bindingMapping[0].binding"]; got != "one" {
+		t.Errorf("bindingMapping[0] = %q, want one", got)
+	}
+	if got, ok := props["spring.cloud.stream.requestreply.bindingMapping[1].binding"]; ok {
+		t.Errorf("bindingMapping[1] = %q, want no duplicate entry", got)
 	}
 }
