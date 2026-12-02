@@ -746,3 +746,36 @@ spring.cloud.stream.requestreply.bindingMapping:
 		t.Errorf("bindingMapping[1] = %q, want no duplicate entry", got)
 	}
 }
+
+func TestRelaxedPropsLookup(t *testing.T) {
+	r := newRelaxedProps(map[string]string{
+		"app.topic-prefix": "dashed",
+		"APP_TOPIC_STAGE":  "env",
+		// Two keys that normalize alike: the smallest wins, deterministically.
+		"dup.fooBar":  "camel",
+		"dup.foo-bar": "dashed",
+		"dup.foo_bar": "underscored",
+		// An exact match beats a relaxed one.
+		"exact.fooBar":  "relaxed",
+		"exact.foo-bar": "exact",
+	})
+	tests := []struct {
+		key, want string
+		ok        bool
+	}{
+		{"app.topic-prefix", "dashed", true},
+		{"app.topicPrefix", "dashed", true},
+		{"app.topic_prefix", "dashed", true},
+		{"app.topic.stage", "", false}, // dots are significant
+		{"APP_TOPICSTAGE", "env", true},
+		{"dup.FOOBAR", "dashed", true}, // "dup.foo-bar" < "dup.fooBar" < "dup.foo_bar"
+		{"exact.foo-bar", "exact", true},
+		{"missing", "", false},
+	}
+	for _, tt := range tests {
+		got, ok := r.lookup(tt.key)
+		if got != tt.want || ok != tt.ok {
+			t.Errorf("lookup(%q) = %q, %v; want %q, %v", tt.key, got, ok, tt.want, tt.ok)
+		}
+	}
+}

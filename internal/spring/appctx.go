@@ -275,29 +275,43 @@ func normalizeKey(key string) string {
 	return strings.ToLower(k)
 }
 
-// lookupRelaxed attempts to find a key in the properties map using Spring's relaxed binding rules.
-func lookupRelaxed(props map[string]string, key string) (string, bool) {
-	// Fast path: exact match
-	if val, ok := props[key]; ok {
-		return val, true
-	}
+// relaxedProps looks up properties using Spring's relaxed binding rules: keys match
+// regardless of case, dashes and underscores (see normalizeKey).
+type relaxedProps struct {
+	props map[string]string
+	keys  map[string]string // normalized key -> original key
+}
 
-	// Slow path: normalized match
-	normKey := normalizeKey(key)
-	// For better performance on repeated lookups, a normalized index could be built,
-	// but mapping sizes are typically small enough that a linear scan is fine.
-	for k, v := range props {
-		if normalizeKey(k) == normKey {
-			return v, true
+// newRelaxedProps indexes the keys of props. Values may change afterwards, but no keys
+// may be added or removed.
+func newRelaxedProps(props map[string]string) relaxedProps {
+	keys := make(map[string]string, len(props))
+	for k := range props {
+		nk := normalizeKey(k)
+		// Several keys can normalize alike (e.g. "a.foo-bar" and "a.fooBar"): pick the
+		// smallest, so the result doesn't depend on map iteration order.
+		if prev, ok := keys[nk]; !ok || k < prev {
+			keys[nk] = k
 		}
 	}
+	return relaxedProps{props: props, keys: keys}
+}
 
+// lookup returns the value of key, preferring an exact match over a relaxed one.
+func (r relaxedProps) lookup(key string) (string, bool) {
+	if val, ok := r.props[key]; ok {
+		return val, true
+	}
+	if k, ok := r.keys[normalizeKey(key)]; ok {
+		return r.props[k], true
+	}
 	return "", false
 }
 
 // resolvePlaceholders iteratively resolves Spring property placeholders in the format ${key} or ${key:default}.
 // It performs up to 10 passes to handle nested placeholders (e.g. ${prefix_${suffix}}).
 func resolvePlaceholders(result map[string]string) {
+	relaxed := newRelaxedProps(result)
 	changed := true
 	iterations := 0
 
@@ -315,7 +329,7 @@ func resolvePlaceholders(result map[string]string) {
 				}
 
 				// Attempt to resolve the key, using relaxed binding to handle mismatching cases/dashes
-				if resolved, ok := lookupRelaxed(result, key); ok {
+				if resolved, ok := relaxed.lookup(key); ok {
 					return resolved
 				}
 
@@ -370,21 +384,22 @@ func StreamBindings(props map[string]string) []StreamBinding {
 	// The default binder can be set as a default binding property
 	// (spring.cloud.stream.default.binder), which takes precedence like any binding
 	// property, or globally (spring.cloud.stream.default-binder).
-	defaultBinder, ok := lookupRelaxed(props, "spring.cloud.stream.default.binder")
+	relaxed := newRelaxedProps(props)
+	defaultBinder, ok := relaxed.lookup("spring.cloud.stream.default.binder")
 	if !ok {
-		defaultBinder, _ = lookupRelaxed(props, "spring.cloud.stream.default-binder")
+		defaultBinder, _ = relaxed.lookup("spring.cloud.stream.default-binder")
 	}
 	binderTypeOf := func(bindingName string) string {
 		// Resolve the binding's binder name (falling back to the default binder), then
 		// map it to its technology type. The binder name is user-chosen and not kept.
-		binder, ok := lookupRelaxed(props, "spring.cloud.stream.bindings."+bindingName+".binder")
+		binder, ok := relaxed.lookup("spring.cloud.stream.bindings." + bindingName + ".binder")
 		if !ok {
 			binder = defaultBinder
 		}
 		if binder == "" {
 			return ""
 		}
-		if t, ok := lookupRelaxed(props, "spring.cloud.stream.binders."+binder+".type"); ok {
+		if t, ok := relaxed.lookup("spring.cloud.stream.binders." + binder + ".type"); ok {
 			return t
 		}
 		// No explicit type configured: the binder name is the type itself.
